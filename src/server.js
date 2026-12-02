@@ -14,6 +14,7 @@ import { isDryRun, setDryRun } from './discord/ops.js';
 import { runAgent, resetConversation, resolveApproval, cancelRun, isSessionRunning, sendUserSteeringMessage } from './agent/loop.js';
 import { getAIConfig, setAIConfig, fetchAvailableModels } from './agent/config.js';
 import { sseManager } from './util/sse.js';
+import { isFixtureMode, getFixtureState, getFixtureSnapshot, runFixtureTurn } from './fixture.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,6 +37,17 @@ app.get('/', (req, res) => {
 
 // Server and Discord State
 app.get('/api/state', async (req, res) => {
+  if (isFixtureMode()) {
+    const aiConfig = getAIConfig();
+    return res.json({
+      ok: true,
+      ...getFixtureState(),
+      model: aiConfig.model,
+      baseURL: aiConfig.baseURL,
+      reasoningEffort: aiConfig.reasoningEffort,
+      hasApiKey: false
+    });
+  }
   try {
     const summary = await getGuildStateSummary();
     const aiConfig = getAIConfig();
@@ -210,6 +222,9 @@ app.get('/api/models', async (req, res) => {
 
 // Guild Snapshot
 app.get('/api/snapshot', async (req, res) => {
+  if (isFixtureMode()) {
+    return res.json({ ok: true, snapshot: getFixtureSnapshot(), fixture: true });
+  }
   try {
     const snapshot = await getSnapshot();
     res.json({ ok: true, snapshot });
@@ -241,6 +256,21 @@ app.post('/api/chat', (req, res) => {
 
   const runId = crypto.randomUUID();
   sseManager.createRun(runId);
+
+  if (isFixtureMode()) {
+    const emit = (eventType, data) => {
+      sseManager.emit(runId, eventType, data);
+    };
+    runFixtureTurn(message, emit)
+      .catch((err) => {
+        emit('error', { message: err.message });
+        emit('done', { summary: 'Fixture run aborted.' });
+      })
+      .finally(() => {
+        setTimeout(() => sseManager.close(runId), 800);
+      });
+    return res.json({ ok: true, runId, steered: false, fixture: true });
+  }
 
   // Kick off the agent run asynchronously in background
   const emit = (eventType, data) => {
@@ -314,10 +344,12 @@ async function start() {
     console.log('Starting Discord Architect server...');
 
     // Attempt Discord connection if credentials exist
-    if (isDiscordConfigured()) {
+    if (isFixtureMode()) {
+      console.log('Fixture mode: local guild only. No Discord connection and no model call.');
+    } else if (isDiscordConfigured()) {
       getDiscordClient();
     } else {
-      console.log('⚡ Discord credentials not found in .env yet. Web Setup Wizard ready at http://' + HOST + ':' + PORT);
+      console.log('Discord credentials not found in .env yet. Web Setup Wizard ready at http://' + HOST + ':' + PORT);
     }
 
     app.listen(PORT, HOST, () => {
